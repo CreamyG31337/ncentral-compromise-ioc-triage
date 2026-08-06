@@ -63,8 +63,8 @@
   },
   "severity": {
     "critical": "Known attacker IP in Take Control logs, or Cloudflared service from an unusual path with tunnel arguments",
-    "high": "Exact Cloudflared service name, Documents\\svchost.exe, or correlated Application Event IDs 4102/8192/8193 with suspicious tokens",
-    "medium": "Recent Take Control logs without IP match, cloudflared binary/service heuristics requiring authorization review",
+    "high": "Tunnel-style service from a user-writable path, or a correlated Application Event ID 4102/8192/8193 triad without an IP match",
+    "medium": "Recent Take Control logs without IP match, cloudflared binary/service heuristics requiring authorization review, or single events matching only Take Control tokens (these occur during every legitimate support session)",
     "info": "Informational context such as Take Control log directory presence"
   }
 }

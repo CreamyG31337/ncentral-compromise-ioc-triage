@@ -4,6 +4,9 @@ ncentral-*-scan-*.csv
 *-scan-*.json
 *-scan-*.csv
 
+# Test output
+tests/testResults.xml
+
 # Editor / OS
 .DS_Store
 Thumbs.db

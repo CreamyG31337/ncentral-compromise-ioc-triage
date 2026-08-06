@@ -36,6 +36,16 @@ Shorter lookback and CSV export:
 .\scripts\Hunt-NcentralCompromise.ps1 -RecentDays 7 -CsvPath .\findings.csv
 ```
 
+Push from an RMM (`iocs.json` must sit beside the `scripts` directory, or pass
+`-IocFile`):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Hunt-NcentralCompromise.ps1 -OutputPath C:\Windows\Temp\ncentral-scan.json
+```
+
+Administrative rights are required for full coverage. Without them the scanner
+exits `2`; pass `-AllowNonElevated` to accept reduced coverage instead.
+
 ## What is checked
 
 | Check | Description |
@@ -43,7 +53,7 @@ Shorter lookback and CSV export:
 | **Cloudflared services** | Exact service name `Cloudflared`, command lines invoking `cloudflared.exe`, and tunnel-style services launching from user profiles, `ProgramData`, or Temp |
 | **Cloudflared processes** | Running processes whose image/command line looks like Cloudflare Tunnel |
 | **Documents svchost** | `Documents\svchost.exe` under local user profiles (N-able published pivot) |
-| **Take Control logs** | Recent `BASupSrvc_*.log*` / `BASupTSHelper_*.log*` under `C:\ProgramData\GetSupportService_N-Central\Logs\`, with in-memory gzip/text scan for IOC IPs/domains |
+| **Take Control logs** | Recent `BASupSrvc_*.log*` / `BASupTSHelper_*.log*` under `C:\ProgramData\GetSupportService_N-Central\Logs\` (recursive), streamed in full — including rolled `.gz` logs — for IOC IPs/domains |
 | **Application events** | Event IDs `4102`, `8192`, and `8193`, including close-together triads and messages mentioning MSP Support / published IPs |
 
 ## Options
@@ -52,11 +62,23 @@ Shorter lookback and CSV export:
 -IocFile PATH                         alternate IoC JSON (default ..\iocs.json)
 -RecentDays N                         lookback for logs/events (default from IoCs)
 -EventCorrelationWindowMinutes N      triad clustering window (default 15)
+-MaxLogScanBytes N                    per-log content-scan cap (default 64 MB)
 -SkipServices / -SkipLogs / -SkipEvents / -SkipDocuments
+-AllowNonElevated                     continue with reduced coverage when not admin
 -OutputPath PATH                      JSON report path
 -CsvPath PATH                         optional CSV export
 -PassThru                             emit finding objects to the pipeline
 ```
+
+## Tests
+
+```powershell
+Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+.\tests\Invoke-Tests.ps1
+```
+
+The suite is read-only, needs no elevation, and runs entirely against synthetic
+fixtures under `TestDrive:`.
 
 ## Output and interpretation
 
@@ -68,7 +90,7 @@ JSON report is written by default.
 |---|---|
 | `0` | No Critical or High findings |
 | `1` | One or more Critical or High findings |
-| `2` | Fatal scanner error (missing IoCs, unexpected failure) |
+| `2` | Fatal scanner error (missing or malformed IoCs, not elevated, unexpected failure) |
 
 **Positive finding meaning:** evidence consistent with published tradecraft was
 observed and should be investigated. Legitimate MSP Take Control usage and
@@ -78,10 +100,12 @@ context unless correlated with IOC infrastructure or unexplained sessions.
 ## Project layout
 
 ```text
-iocs.json                              machine-readable indicators
-scripts/Hunt-NcentralCompromise.ps1    Windows endpoint hunter
-docs/ncentral-compromise-iocs.md       human-readable IoC notes
-docs/script-reference.md               CLI / schema / exit codes
+iocs.json                                    machine-readable indicators
+scripts/Hunt-NcentralCompromise.ps1          Windows endpoint hunter
+tests/Hunt-NcentralCompromise.Tests.ps1      Pester 5 suite
+tests/Invoke-Tests.ps1                       test runner
+docs/ncentral-compromise-iocs.md             human-readable IoC notes
+docs/script-reference.md                     CLI / schema / exit codes
 ```
 
 ## Documentation

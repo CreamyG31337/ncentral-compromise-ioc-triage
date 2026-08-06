@@ -66,9 +66,15 @@ Domains reported by Huntress:
 | Severity | Typical meaning |
 |---|---|
 | Critical | Documents `svchost.exe`, Cloudflared from unusual path / exact name with tunnel args, or log/event match to published attacker infrastructure |
-| High | Cloudflared-like service/process needing review; event triad / MSP Support tokens without IP match |
-| Medium | Recent Take Control logs without IOC content match |
-| Info | Directory presence / absence context |
+| High | Cloudflared-like service/process needing review; full event triad without an IP match |
+| Medium | Recent Take Control logs without IOC content match; single events matching only Take Control tokens |
+| Info | Directory presence / absence context; a log too large to scan within the byte cap |
+
+A single event mentioning `MSP Support`, `Take Control`, or `BASup` is **Medium**,
+not High: those strings appear in every legitimate support session, so scoring
+them higher would make the exit code meaningless on any actively managed
+endpoint. The full 4102 / 8192 / 8193 triad remains High, and any published
+attacker IP promotes the finding to Critical.
 
 ## Sources
 

@@ -20,6 +20,8 @@ Every IoC change must:
 - Do not add exploit code, malware samples, payload builders, or shellcode.
 - Keep PowerShell compatible with Windows PowerShell 5.1.
 - Prefer adding modular `Invoke-*` functions over growing the main block.
+- Put decision logic in a pure function the tests can call directly, and keep
+  the `Invoke-*` check a thin wrapper around it.
 - Explain likely false positives and confidence in finding `Details` text.
 - Note when published IPs are commercial VPN exits.
 
@@ -29,10 +31,19 @@ Before opening a pull request:
 
 ```powershell
 python -m json.tool .\iocs.json
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-Tests.ps1
 ```
 
-Parse the PowerShell script with the AST example in `AGENTS.md`, then exercise
-it against a controlled test host. Prefer dry runs that only produce reports.
+Run the suite under Windows PowerShell 5.1 (as above) rather than only
+PowerShell 7 — that is the supported target. Pester 5.x is required:
+
+```powershell
+Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+```
+
+New detections need a test. Bug fixes need a regression test that fails without
+the fix. Then exercise the scanner against a controlled test host; it only ever
+produces reports.
 
 ## Reports and issues
 

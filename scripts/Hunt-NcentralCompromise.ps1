@@ -1,5 +1,4 @@
 #requires -Version 5.1
-#requires -RunAsAdministrator
 <#
 .SYNOPSIS
 Read-only Windows endpoint hunt for post-exploitation artifacts tied to
@@ -23,6 +22,13 @@ sessions and authorized cloudflared deployments can produce overlapping
 artifacts — correlate with ticket history, viewer identity, and N-central UI
 logs before concluding compromise.
 
+Administrative rights are required for full coverage (other users' profiles,
+service command lines, Application Event Log). The script exits 2 when not
+elevated unless -AllowNonElevated is supplied.
+
+Dot-sourcing this file loads its functions without running a scan, which is how
+the Pester suite in tests/ exercises the detection logic.
+
 .PARAMETER IocFile
 Path to machine-readable IoCs (default: ../iocs.json relative to this script).
 
@@ -32,6 +38,11 @@ Lookback window for Take Control logs and Application Event Log queries
 
 .PARAMETER EventCorrelationWindowMinutes
 Maximum span used when clustering Application Event IDs 4102, 8192, and 8193.
+
+.PARAMETER MaxLogScanBytes
+Upper bound on bytes read per Take Control log file during content scanning
+(default 64 MB). Files larger than this are scanned up to the cap and the
+finding records truncated = $true.
 
 .PARAMETER SkipServices
 Skip Windows service / cloudflared checks.
@@ -44,6 +55,9 @@ Skip Application Event Log correlation.
 
 .PARAMETER SkipDocuments
 Skip Documents\svchost.exe checks.
+
+.PARAMETER AllowNonElevated
+Continue with reduced coverage instead of exiting when not running elevated.
 
 .PARAMETER OutputPath
 JSON report path. Defaults to a timestamped file in the current directory.
@@ -67,13 +81,22 @@ Sources:
 #>
 [CmdletBinding()]
 param(
-    [string]$IocFile = (Join-Path (Split-Path $PSScriptRoot -Parent) 'iocs.json'),
+    # No $PSScriptRoot-derived default here: under `powershell.exe -File` (how an
+    # RMM pushes this script) $PSScriptRoot is still empty while an advanced
+    # script's parameter defaults are bound, so the default is resolved in
+    # Resolve-DefaultIocFile instead.
+    [string]$IocFile,
+    [ValidateRange(0, 3650)]
     [int]$RecentDays = 0,
+    [ValidateRange(0, 10080)]
     [int]$EventCorrelationWindowMinutes = 0,
+    [ValidateRange(65536, 2147483647)]
+    [int]$MaxLogScanBytes = 67108864,
     [switch]$SkipServices,
     [switch]$SkipLogs,
     [switch]$SkipEvents,
     [switch]$SkipDocuments,
+    [switch]$AllowNonElevated,
     [string]$OutputPath,
     [string]$CsvPath,
     [switch]$PassThru
@@ -83,7 +106,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $script:Findings = New-Object 'System.Collections.Generic.List[object]'
 $script:Errors = New-Object 'System.Collections.Generic.List[object]'
-$ScannerVersion = '1.0.0'
+$ScannerVersion = '1.1.0'
 
 function Add-Finding {
     param(
@@ -93,7 +116,7 @@ function Add-Finding {
         [string]$Details,
         [string]$Timestamp = '',
         [string]$Target = '',
-        [hashtable]$Evidence = @{}
+        [System.Collections.IDictionary]$Evidence = @{}
     )
     if ([string]::IsNullOrWhiteSpace($Timestamp)) {
         $Timestamp = [DateTime]::UtcNow.ToString('o')
@@ -117,15 +140,115 @@ function Add-ScanError {
     })
 }
 
+function Test-IsElevated {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        return (New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Resolve-DefaultIocFile {
+    <#
+    .SYNOPSIS
+    Returns the repository's iocs.json path (sibling of the scripts directory),
+    falling back to the current directory when the script location is unknown.
+    #>
+    param([string]$ScriptRoot = $PSScriptRoot)
+    $root = if (-not [string]::IsNullOrWhiteSpace($ScriptRoot)) {
+        Split-Path $ScriptRoot -Parent
+    }
+    else {
+        (Get-Location).ProviderPath
+    }
+    if ([string]::IsNullOrWhiteSpace($root)) { $root = (Get-Location).ProviderPath }
+    return (Join-Path $root 'iocs.json')
+}
+
+function Test-IocSchema {
+    <#
+    .SYNOPSIS
+    Validates that a parsed IoC document carries the fields the scanner reads.
+    Returns the list of problems; an empty list means the document is usable.
+    Explicit validation keeps a malformed IoC file from surfacing as an opaque
+    StrictMode "property not found" failure mid-scan.
+    #>
+    param([object]$Iocs)
+
+    $problems = New-Object 'System.Collections.Generic.List[string]'
+    if ($null -eq $Iocs) {
+        $problems.Add('IoC document is empty or not valid JSON.')
+        return $problems
+    }
+
+    $requiredSections = @{
+        'network'  = @('attackerIps', 'maliciousDomains')
+        'endpoint' = @(
+            'takeControlLogDirectory', 'takeControlLogPatterns', 'serviceNameExact',
+            'cloudflaredBinaryNames', 'suspiciousServicePathPatterns',
+            'documentsSvchostRelativePath', 'applicationEventIds',
+            'suspiciousEventTokens', 'recentDays'
+        )
+    }
+
+    foreach ($section in $requiredSections.Keys) {
+        $sectionValue = $Iocs.PSObject.Properties[$section]
+        if ($null -eq $sectionValue -or $null -eq $sectionValue.Value) {
+            $problems.Add("Missing required section: $section")
+            continue
+        }
+        foreach ($field in $requiredSections[$section]) {
+            if ($null -eq $sectionValue.Value.PSObject.Properties[$field]) {
+                $problems.Add("Missing required field: $section.$field")
+            }
+        }
+    }
+    return $problems
+}
+
 function Get-ExecutableFromCommand {
+    <#
+    .SYNOPSIS
+    Extracts the image path from a service/process command line.
+    .DESCRIPTION
+    Windows service PathName values are frequently unquoted even when the path
+    contains spaces (e.g. C:\Program Files (x86)\App\app.exe /svc). Splitting on
+    the first space would drop the executable entirely, so unquoted input is
+    resolved by testing progressively longer prefixes against the filesystem
+    before falling back to the first token.
+    #>
     param([string]$Command)
     if ([string]::IsNullOrWhiteSpace($Command)) { return $null }
     $expanded = [Environment]::ExpandEnvironmentVariables($Command.Trim())
-    if ($expanded -match '^\s*"([^"]+\.(?:exe|com|scr|bin))"') {
+
+    if ($expanded -match '^\s*"([^"]+)"') {
         return $Matches[1]
     }
-    if ($expanded -match '^\s*([^\s]+\.(?:exe|com|scr|bin))') {
+
+    $tokens = $expanded -split '\s+'
+    $candidate = ''
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $candidate = if ($i -eq 0) { $tokens[0] } else { "$candidate $($tokens[$i])" }
+        foreach ($probe in @($candidate, "$candidate.exe")) {
+            try {
+                if (Test-Path -LiteralPath $probe -PathType Leaf) { return $probe }
+            }
+            catch {
+                # Malformed path fragment (invalid characters); keep extending.
+            }
+        }
+    }
+
+    # Nothing resolved on disk (deleted binary, remote path, odd quoting):
+    # fall back to the longest leading run that ends in an executable extension.
+    if ($expanded -match '^(.+?\.(?:exe|com|scr|bin))(?:\s|$)') {
         return $Matches[1]
+    }
+    if ($tokens.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($tokens[0])) {
+        return $tokens[0]
     }
     return $null
 }
@@ -149,17 +272,114 @@ function Test-CloudflaredCommand {
             return $true
         }
     }
-    if ($Command -match '(?i)\b(tunnel|cloudflare)\b' -and $Command -match '(?i)\b(run|service|token|--token|--url)\b') {
+    # Leading word boundary only, so cloudflared / tunnelhelper / tunneld variants
+    # are still caught. Both halves must match, which keeps ordinary services that
+    # merely contain the word "service" out of the results.
+    if ($Command -match '(?i)\b(tunnel|cloudflare)' -and $Command -match '(?i)(\brun\b|\bservice\b|\btoken\b|--token|--url)') {
         return $true
     }
     return $false
 }
 
-function Get-TextFromMaybeGzip {
+function Get-LocalUserProfilePath {
+    <#
+    .SYNOPSIS
+    Enumerates real user profile directories from the ProfileList registry key,
+    falling back to <SystemDrive>\Users. Avoids assuming Windows lives on C:.
+    Read-only: the registry is queried, never written.
+    #>
+    param()
+    $paths = New-Object 'System.Collections.Generic.List[string]'
+    $profileListKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+    try {
+        foreach ($key in @(Get-ChildItem -LiteralPath $profileListKey -ErrorAction Stop)) {
+            $sid = Split-Path $key.Name -Leaf
+            # Skip LocalSystem / LocalService / NetworkService.
+            if ($sid -match '^S-1-5-(18|19|20)$') { continue }
+            $imagePath = (Get-ItemProperty -LiteralPath $key.PSPath -Name 'ProfileImagePath' -ErrorAction SilentlyContinue).ProfileImagePath
+            if ([string]::IsNullOrWhiteSpace($imagePath)) { continue }
+            $imagePath = [Environment]::ExpandEnvironmentVariables($imagePath)
+            if (Test-Path -LiteralPath $imagePath -PathType Container) {
+                $paths.Add($imagePath)
+            }
+        }
+    }
+    catch {
+        Add-ScanError -Target $profileListKey -Exception $_.Exception
+    }
+
+    if ($paths.Count -eq 0) {
+        $usersRoot = Join-Path ($env:SystemDrive + '\') 'Users'
+        try {
+            Get-ChildItem -LiteralPath $usersRoot -Directory -ErrorAction Stop |
+                Where-Object { $_.Name -notin @('Public', 'Default', 'Default User', 'All Users') } |
+                ForEach-Object { $paths.Add($_.FullName) }
+        }
+        catch {
+            Add-ScanError -Target $usersRoot -Exception $_.Exception
+        }
+    }
+    return @($paths | Sort-Object -Unique)
+}
+
+function Find-IndicatorMatches {
+    param(
+        [string]$Text,
+        [string[]]$Ips,
+        [string[]]$Domains
+    )
+    $matchedIps = New-Object 'System.Collections.Generic.List[string]'
+    $matchedDomains = New-Object 'System.Collections.Generic.List[string]'
+    if ([string]::IsNullOrEmpty($Text)) {
+        return [pscustomobject]@{ Ips = @(); Domains = @() }
+    }
+    foreach ($ip in $Ips) {
+        if ($Text.IndexOf($ip, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $matchedIps.Add($ip)
+        }
+    }
+    foreach ($domain in $Domains) {
+        if ($Text.IndexOf($domain, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            $matchedDomains.Add($domain)
+        }
+    }
+    return [pscustomobject]@{
+        Ips     = @($matchedIps | Select-Object -Unique)
+        Domains = @($matchedDomains | Select-Object -Unique)
+    }
+}
+
+function Find-IndicatorMatchesInFile {
+    <#
+    .SYNOPSIS
+    Streams a (optionally gzip-compressed) log file and reports which IoC IPs and
+    domains appear in it.
+    .DESCRIPTION
+    Reads in overlapping chunks so the whole file is covered without loading it
+    into memory and without missing an indicator that straddles a chunk boundary.
+    Returns $null only when the file could not be read at all; the Truncated flag
+    reports whether MaxChars stopped the scan early, so a partial scan is never
+    silently presented as a clean one.
+    #>
     param(
         [string]$Path,
-        [int]$MaxChars = 1048576
+        [string[]]$Ips,
+        [string[]]$Domains,
+        [int]$MaxChars = 67108864,
+        [int]$ChunkSize = 262144
     )
+
+    $indicators = @(@($Ips) + @($Domains) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $overlap = 0
+    foreach ($indicator in $indicators) {
+        if ($indicator.Length -gt $overlap) { $overlap = $indicator.Length }
+    }
+    if ($overlap -gt 0) { $overlap = $overlap - 1 }
+    if ($ChunkSize -le $overlap) { $ChunkSize = $overlap + 1 }
+
+    $matchedIps = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $matchedDomains = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+
     $stream = $null
     $gz = $null
     $reader = $null
@@ -189,47 +409,128 @@ function Get-TextFromMaybeGzip {
         else {
             $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8, $true)
         }
-        $buffer = New-Object char[] $MaxChars
-        $read = $reader.Read($buffer, 0, $MaxChars)
-        if ($read -le 0) { return '' }
-        return -join $buffer[0..($read - 1)]
+
+        $buffer = New-Object char[] $ChunkSize
+        $carry = ''
+        $charsScanned = 0
+        $truncated = $false
+
+        while ($true) {
+            $toRead = $ChunkSize
+            $remaining = $MaxChars - $charsScanned
+            if ($remaining -le 0) { $truncated = $true; break }
+            if ($remaining -lt $toRead) { $toRead = $remaining }
+
+            $read = $reader.Read($buffer, 0, $toRead)
+            if ($read -le 0) { break }
+            $charsScanned += $read
+
+            $window = $carry + [string]::new($buffer, 0, $read)
+            foreach ($ip in $Ips) {
+                if (-not $matchedIps.Contains($ip) -and
+                    $window.IndexOf($ip, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    [void]$matchedIps.Add($ip)
+                }
+            }
+            foreach ($domain in $Domains) {
+                if (-not $matchedDomains.Contains($domain) -and
+                    $window.IndexOf($domain, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    [void]$matchedDomains.Add($domain)
+                }
+            }
+
+            if ($overlap -gt 0 -and $window.Length -gt $overlap) {
+                $carry = $window.Substring($window.Length - $overlap)
+            }
+            elseif ($overlap -gt 0) {
+                $carry = $window
+            }
+        }
+
+        return [pscustomobject]@{
+            Ips          = @($matchedIps)
+            Domains      = @($matchedDomains)
+            CharsScanned = $charsScanned
+            Truncated    = $truncated
+        }
     }
     catch {
         Add-ScanError -Target $Path -Exception $_.Exception
         return $null
     }
     finally {
+        # Disposing the reader disposes the streams it wraps; dispose the rest
+        # only when construction never got that far.
         if ($null -ne $reader) { $reader.Dispose() }
         elseif ($null -ne $gz) { $gz.Dispose() }
         elseif ($null -ne $stream) { $stream.Dispose() }
     }
 }
 
-function Find-IndicatorMatches {
+function Get-FileHashSafe {
+    <#
+    .SYNOPSIS
+    SHA-256 of a file, or a short reason string when hashing fails. Hashing a
+    locked or in-use binary must never suppress the finding that referenced it.
+    #>
+    param([string]$Path)
+    try {
+        return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+    }
+    catch {
+        return "unavailable: $($_.Exception.Message)"
+    }
+}
+
+function Get-EventTriadCluster {
+    <#
+    .SYNOPSIS
+    Finds time-local clusters that contain every ID in -RequiredIds.
+    .DESCRIPTION
+    Order-independent: a triad is reported whichever ID happens to arrive first,
+    and each event is consumed by at most one reported cluster so a burst of
+    events does not emit one near-duplicate finding per anchor.
+    Input objects need TimeCreated and Id properties (Get-WinEvent records, or
+    equivalents in tests).
+    #>
     param(
-        [string]$Text,
-        [string[]]$Ips,
-        [string[]]$Domains
+        [object[]]$Events,
+        [int[]]$RequiredIds,
+        [int]$WindowMinutes
     )
-    $matchedIps = New-Object 'System.Collections.Generic.List[string]'
-    $matchedDomains = New-Object 'System.Collections.Generic.List[string]'
-    if ([string]::IsNullOrEmpty($Text)) {
-        return [pscustomobject]@{ Ips = @(); Domains = @() }
-    }
-    foreach ($ip in $Ips) {
-        if ($Text.IndexOf($ip, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            $matchedIps.Add($ip)
+    $clusters = New-Object 'System.Collections.Generic.List[object]'
+    if ($null -eq $Events -or @($Events).Count -eq 0) { return $clusters }
+
+    $ordered = @($Events | Sort-Object TimeCreated)
+    $consumed = New-Object 'System.Collections.Generic.HashSet[int]'
+
+    for ($i = 0; $i -lt $ordered.Count; $i++) {
+        if ($consumed.Contains($i)) { continue }
+        $anchor = $ordered[$i]
+        $windowEnd = $anchor.TimeCreated.AddMinutes($WindowMinutes)
+
+        $memberIndexes = New-Object 'System.Collections.Generic.List[int]'
+        for ($j = $i; $j -lt $ordered.Count; $j++) {
+            if ($ordered[$j].TimeCreated -gt $windowEnd) { break }
+            if ($consumed.Contains($j)) { continue }
+            $memberIndexes.Add($j)
         }
-    }
-    foreach ($domain in $Domains) {
-        if ($Text.IndexOf($domain, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            $matchedDomains.Add($domain)
+
+        $members = @($memberIndexes | ForEach-Object { $ordered[$_] })
+        $ids = @($members | ForEach-Object { [int]$_.Id } | Select-Object -Unique)
+        $complete = $true
+        foreach ($requiredId in $RequiredIds) {
+            if ($ids -notcontains $requiredId) { $complete = $false; break }
         }
+        if (-not $complete) { continue }
+
+        foreach ($index in $memberIndexes) { [void]$consumed.Add($index) }
+        $clusters.Add([pscustomobject]@{
+            Anchor = $anchor
+            Events = $members
+        })
     }
-    return [pscustomobject]@{
-        Ips     = @($matchedIps | Select-Object -Unique)
-        Domains = @($matchedDomains | Select-Object -Unique)
-    }
+    return $clusters
 }
 
 function Invoke-ServiceChecks {
@@ -278,15 +579,14 @@ function Invoke-ServiceChecks {
                 if ($suspiciousPath -and ($pathName -match '(?i)(tunnel|cloudflare|cf[-_]?tunnel|ngrok|bore|frpc)')) {
                     Add-Finding -Severity 'High' -ArtifactType 'suspicious_service_path' `
                         -Target $name `
-                        -Timestamp ([DateTime]::UtcNow.ToString('o')) `
                         -Details 'Service executes a tunnel-related binary from a user, Temp, or ProgramData path.' `
-                        -Evidence @{
+                        -Evidence ([ordered]@{
                             displayName = $displayName
                             pathName    = $pathName
                             executable  = $executable
                             startMode   = $startMode
                             state       = $state
-                        }
+                        })
                 }
                 continue
             }
@@ -308,20 +608,27 @@ function Invoke-ServiceChecks {
                 'Service command line references cloudflared or Cloudflare tunnel-style arguments. Validate whether this tunnel is approved.'
             }
 
+            $fileExists = $false
+            $sha256 = $null
+            if ($executable) {
+                try { $fileExists = Test-Path -LiteralPath $executable -PathType Leaf } catch { $fileExists = $false }
+                if ($fileExists) { $sha256 = Get-FileHashSafe -Path $executable }
+            }
+
             Add-Finding -Severity $severity -ArtifactType 'cloudflared_service' `
                 -Target $name `
-                -Timestamp ([DateTime]::UtcNow.ToString('o')) `
                 -Details $details `
-                -Evidence @{
-                    displayName      = $displayName
-                    pathName         = $pathName
-                    executable       = $executable
-                    startMode        = $startMode
-                    state            = $state
-                    exactNameMatch   = $nameIsCloudflared
-                    suspiciousPath   = $suspiciousPath
-                    fileExists       = if ($executable) { Test-Path -LiteralPath $executable -PathType Leaf } else { $false }
-                }
+                -Evidence ([ordered]@{
+                    displayName    = $displayName
+                    pathName       = $pathName
+                    executable     = $executable
+                    startMode      = $startMode
+                    state          = $state
+                    exactNameMatch = $nameIsCloudflared
+                    suspiciousPath = $suspiciousPath
+                    fileExists     = $fileExists
+                    sha256         = $sha256
+                })
         }
         catch {
             Add-ScanError -Target ("service:{0}" -f $service.Name) -Exception $_.Exception
@@ -343,7 +650,7 @@ function Invoke-ServiceChecks {
             $created = ''
             if ($process.CreationDate) {
                 try {
-                    $created = ([System.Management.ManagementDateTimeConverter]::ToDateTime($process.CreationDate)).ToUniversalTime().ToString('o')
+                    $created = ([DateTime]$process.CreationDate).ToUniversalTime().ToString('o')
                 }
                 catch {
                     $created = [string]$process.CreationDate
@@ -354,13 +661,13 @@ function Invoke-ServiceChecks {
                 -Target ("PID {0} ({1})" -f $process.ProcessId, $process.Name) `
                 -Timestamp $(if ($created) { $created } else { [DateTime]::UtcNow.ToString('o') }) `
                 -Details 'Running process appears related to cloudflared / Cloudflare Tunnel.' `
-                -Evidence @{
+                -Evidence ([ordered]@{
                     processId      = $process.ProcessId
                     name           = $process.Name
                     executablePath = $executablePath
                     commandLine    = $commandLine
                     suspiciousPath = $suspiciousPath
-                }
+                })
         }
     }
     catch {
@@ -376,32 +683,29 @@ function Invoke-DocumentsSvchostChecks {
         $relative = 'Documents\svchost.exe'
     }
 
-    $userRoots = @()
-    try {
-        $userRoots = @(Get-ChildItem -LiteralPath 'C:\Users' -Directory -ErrorAction Stop |
-            Where-Object { $_.Name -notin @('Public', 'Default', 'Default User', 'All Users') })
-    }
-    catch {
-        Add-ScanError -Target 'C:\Users' -Exception $_.Exception
+    $userRoots = @(Get-LocalUserProfilePath)
+    if ($userRoots.Count -eq 0) {
+        Add-ScanError -Target 'user profiles' -Exception (
+            New-Object System.Exception('No user profile directories could be enumerated.'))
         return
     }
 
     foreach ($userDir in $userRoots) {
-        $candidate = Join-Path $userDir.FullName $relative
-        if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        $candidate = Join-Path $userDir $relative
         try {
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
             $item = Get-Item -LiteralPath $candidate -Force
             Add-Finding -Severity 'Critical' -ArtifactType 'documents_svchost' `
                 -Target $item.FullName `
                 -Timestamp $item.LastWriteTimeUtc.ToString('o') `
                 -Details 'svchost.exe located under a user Documents folder, matching N-able published post-exploitation guidance. Preserve the file for analysis; do not confuse with legitimate System32\svchost.exe.' `
-                -Evidence @{
-                    length           = $item.Length
-                    creationTimeUtc  = $item.CreationTimeUtc.ToString('o')
-                    lastWriteTimeUtc = $item.LastWriteTimeUtc.ToString('o')
+                -Evidence ([ordered]@{
+                    length            = $item.Length
+                    creationTimeUtc   = $item.CreationTimeUtc.ToString('o')
+                    lastWriteTimeUtc  = $item.LastWriteTimeUtc.ToString('o')
                     lastAccessTimeUtc = $item.LastAccessTimeUtc.ToString('o')
-                    sha256           = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash
-                }
+                    sha256            = (Get-FileHashSafe -Path $item.FullName)
+                })
         }
         catch {
             Add-ScanError -Target $candidate -Exception $_.Exception
@@ -413,10 +717,11 @@ function Invoke-TakeControlLogChecks {
     param(
         [object]$EndpointIocs,
         [object]$NetworkIocs,
-        [int]$Days
+        [int]$Days,
+        [int]$MaxScanChars = 67108864
     )
 
-    $logDir = [string]$EndpointIocs.takeControlLogDirectory
+    $logDir = [Environment]::ExpandEnvironmentVariables([string]$EndpointIocs.takeControlLogDirectory)
     $patterns = @($EndpointIocs.takeControlLogPatterns | ForEach-Object { [string]$_ })
     $ips = @($NetworkIocs.attackerIps | ForEach-Object { [string]$_ })
     $domains = @($NetworkIocs.maliciousDomains | ForEach-Object { [string]$_ })
@@ -426,19 +731,19 @@ function Invoke-TakeControlLogChecks {
         Add-Finding -Severity 'Info' -ArtifactType 'take_control_logs_absent' `
             -Target $logDir `
             -Details 'Take Control log directory not present. Host may not be N-central managed, or the agent/path differs.' `
-            -Evidence @{ exists = $false }
+            -Evidence ([ordered]@{ exists = $false })
         return
     }
 
     Add-Finding -Severity 'Info' -ArtifactType 'take_control_logs_present' `
         -Target $logDir `
         -Details 'Take Control log directory exists. Recent log files are expected for legitimate MSP support and become high-signal only when correlated with IOC IPs or unexplained sessions.' `
-        -Evidence @{ exists = $true }
+        -Evidence ([ordered]@{ exists = $true })
 
     $files = New-Object 'System.Collections.Generic.List[System.IO.FileInfo]'
     foreach ($pattern in $patterns) {
         try {
-            Get-ChildItem -LiteralPath $logDir -File -Filter $pattern -ErrorAction SilentlyContinue |
+            Get-ChildItem -LiteralPath $logDir -File -Filter $pattern -Recurse -ErrorAction SilentlyContinue |
                 ForEach-Object { $files.Add($_) }
         }
         catch {
@@ -455,26 +760,36 @@ function Invoke-TakeControlLogChecks {
             -Target $file.FullName `
             -Timestamp $file.LastWriteTimeUtc.ToString('o') `
             -Details 'Recently created/modified Take Control log. Presence alone is not compromise; inspect contents for IOC IPs and unexplained session timing.' `
-            -Evidence @{
-                length            = $file.Length
-                creationTimeUtc   = $file.CreationTimeUtc.ToString('o')
-                lastWriteTimeUtc  = $file.LastWriteTimeUtc.ToString('o')
-            }
+            -Evidence ([ordered]@{
+                length           = $file.Length
+                creationTimeUtc  = $file.CreationTimeUtc.ToString('o')
+                lastWriteTimeUtc = $file.LastWriteTimeUtc.ToString('o')
+            })
 
-        $text = Get-TextFromMaybeGzip -Path $file.FullName
-        if ($null -eq $text) { continue }
-        $matches = Find-IndicatorMatches -Text $text -Ips $ips -Domains $domains
-        if ($matches.Ips.Count -gt 0 -or $matches.Domains.Count -gt 0) {
+        $scan = Find-IndicatorMatchesInFile -Path $file.FullName -Ips $ips -Domains $domains -MaxChars $MaxScanChars
+        if ($null -eq $scan) { continue }
+        if ($scan.Ips.Count -gt 0 -or $scan.Domains.Count -gt 0) {
             Add-Finding -Severity 'Critical' -ArtifactType 'take_control_log_ioc_match' `
                 -Target $file.FullName `
                 -Timestamp $file.LastWriteTimeUtc.ToString('o') `
                 -Details 'Take Control log content references published attacker infrastructure (IP and/or domain). Correlate with N-central UI session logs and ticket history.' `
-                -Evidence @{
-                    matchedIps     = $matches.Ips
-                    matchedDomains = $matches.Domains
-                    scannedChars   = $text.Length
+                -Evidence ([ordered]@{
+                    matchedIps     = @($scan.Ips)
+                    matchedDomains = @($scan.Domains)
+                    scannedChars   = $scan.CharsScanned
+                    truncated      = $scan.Truncated
                     note           = [string]$NetworkIocs.notes
-                }
+                })
+        }
+        elseif ($scan.Truncated) {
+            Add-Finding -Severity 'Info' -ArtifactType 'take_control_log_scan_truncated' `
+                -Target $file.FullName `
+                -Timestamp $file.LastWriteTimeUtc.ToString('o') `
+                -Details 'Log exceeded the content-scan cap; the tail of this file was not searched for IOC infrastructure. Re-run with a larger -MaxLogScanBytes to scan it fully.' `
+                -Evidence ([ordered]@{
+                    scannedChars = $scan.CharsScanned
+                    length       = $file.Length
+                })
         }
     }
 }
@@ -499,14 +814,19 @@ function Invoke-EventLogChecks {
             Id        = $eventIds
             StartTime = $startTime
         }
-        $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction Stop)
-    }
-    catch [System.Management.Automation.CmdletInvocationException] {
-        if ($_.Exception.Message -match 'No events were found') {
-            return
+        # Get-WinEvent raises a terminating error when a filter matches nothing;
+        # SilentlyContinue keeps "no events" from being reported as a scan error,
+        # and is locale-independent unlike matching the exception message text.
+        $events = @(Get-WinEvent -FilterHashtable $filter -ErrorAction SilentlyContinue -ErrorVariable winEventError)
+        if ($events.Count -eq 0 -and $winEventError) {
+            $realError = @($winEventError | Where-Object {
+                $_.Exception -isnot [System.Diagnostics.Eventing.Reader.EventLogNotFoundException] -and
+                $_.FullyQualifiedErrorId -notmatch 'NoMatchingEventsFound'
+            })
+            if ($realError.Count -gt 0) {
+                Add-ScanError -Target 'Application Event Log' -Exception $realError[0].Exception
+            }
         }
-        Add-ScanError -Target 'Application Event Log' -Exception $_.Exception
-        return
     }
     catch {
         Add-ScanError -Target 'Application Event Log' -Exception $_.Exception
@@ -515,7 +835,10 @@ function Invoke-EventLogChecks {
 
     if ($events.Count -eq 0) { return }
 
-    # Individual events mentioning IOC IPs or MSP Support tokens
+    # Individual events mentioning IOC IPs or MSP Support tokens.
+    # Token-only hits stay Medium: "Take Control" / "BASup" strings appear in
+    # every legitimate support session, so promoting them to High would make the
+    # exit code meaningless on any actively managed endpoint.
     foreach ($evt in $events) {
         $message = [string]$evt.Message
         $ipHits = Find-IndicatorMatches -Text $message -Ips $ips -Domains @()
@@ -524,61 +847,47 @@ function Invoke-EventLogChecks {
         })
         if ($ipHits.Ips.Count -eq 0 -and $tokenHits.Count -eq 0) { continue }
 
-        $severity = if ($ipHits.Ips.Count -gt 0) { 'Critical' } else { 'High' }
+        $severity = if ($ipHits.Ips.Count -gt 0) { 'Critical' } else { 'Medium' }
         Add-Finding -Severity $severity -ArtifactType 'application_event_ioc' `
             -Target ("Application/EventID {0}" -f $evt.Id) `
             -Timestamp $evt.TimeCreated.ToUniversalTime().ToString('o') `
             -Details 'Application event matches Take Control abuse tokens and/or published attacker IPs observed during malicious MSP Support sessions.' `
-            -Evidence @{
-                eventId      = $evt.Id
-                providerName = $evt.ProviderName
-                matchedIps   = $ipHits.Ips
-                matchedTokens = $tokenHits
+            -Evidence ([ordered]@{
+                eventId        = $evt.Id
+                providerName   = $evt.ProviderName
+                matchedIps     = @($ipHits.Ips)
+                matchedTokens  = @($tokenHits)
                 messagePreview = $(if ($message.Length -gt 400) { $message.Substring(0, 400) + '...' } else { $message })
-            }
+            })
     }
 
     # Cluster: 4102 + 8192 + 8193 occurring closely together (Huntress observation)
-    $ordered = @($events | Sort-Object TimeCreated)
-    for ($i = 0; $i -lt $ordered.Count; $i++) {
-        $anchor = $ordered[$i]
-        $windowEnd = $anchor.TimeCreated.AddMinutes($WindowMinutes)
-        $cluster = @($ordered | Where-Object {
-            $_.TimeCreated -ge $anchor.TimeCreated -and $_.TimeCreated -le $windowEnd
-        })
-        $ids = @($cluster.Id | Select-Object -Unique)
-        $has4102 = $ids -contains 4102
-        $has8192 = $ids -contains 8192
-        $has8193 = $ids -contains 8193
-        if (-not ($has4102 -and $has8192 -and $has8193)) { continue }
-
-        # Deduplicate by emitting once per anchor that starts a full triad
-        if ($anchor.Id -ne 4102) { continue }
-
-        $clusterMessages = ($cluster | ForEach-Object { [string]$_.Message }) -join "`n"
+    $clusters = @(Get-EventTriadCluster -Events $events -RequiredIds $eventIds -WindowMinutes $WindowMinutes)
+    foreach ($cluster in $clusters) {
+        $clusterMessages = ($cluster.Events | ForEach-Object { [string]$_.Message }) -join "`n"
         $ipHits = Find-IndicatorMatches -Text $clusterMessages -Ips $ips -Domains @()
         $tokenHits = @($tokens | Where-Object {
             $clusterMessages.IndexOf($_, [StringComparison]::OrdinalIgnoreCase) -ge 0
         })
-        $severity = if ($ipHits.Ips.Count -gt 0 -or $tokenHits.Count -gt 0) { 'Critical' } else { 'High' }
+        $severity = if ($ipHits.Ips.Count -gt 0) { 'Critical' } else { 'High' }
 
         Add-Finding -Severity $severity -ArtifactType 'application_event_triad' `
-            -Target ("Application Event IDs 4102/8192/8193 near {0:o}" -f $anchor.TimeCreated.ToUniversalTime()) `
-            -Timestamp $anchor.TimeCreated.ToUniversalTime().ToString('o') `
+            -Target ("Application Event IDs 4102/8192/8193 near {0:o}" -f $cluster.Anchor.TimeCreated.ToUniversalTime()) `
+            -Timestamp $cluster.Anchor.TimeCreated.ToUniversalTime().ToString('o') `
             -Details 'Event IDs 4102, 8192, and 8193 occurred within the correlation window. Huntress observed this triad during malicious Take Control connections via MSP Support.' `
-            -Evidence @{
+            -Evidence ([ordered]@{
                 windowMinutes = $WindowMinutes
-                eventCount    = $cluster.Count
-                eventIds      = @($cluster | ForEach-Object {
+                eventCount    = @($cluster.Events).Count
+                eventIds      = @($cluster.Events | ForEach-Object {
                     [pscustomobject]@{
-                        id        = $_.Id
-                        timeUtc   = $_.TimeCreated.ToUniversalTime().ToString('o')
-                        provider  = $_.ProviderName
+                        id       = $_.Id
+                        timeUtc  = $_.TimeCreated.ToUniversalTime().ToString('o')
+                        provider = $_.ProviderName
                     }
                 })
-                matchedIps    = $ipHits.Ips
-                matchedTokens = $tokenHits
-            }
+                matchedIps    = @($ipHits.Ips)
+                matchedTokens = @($tokenHits)
+            })
     }
 }
 
@@ -604,12 +913,42 @@ function Convert-FindingsToCsvRows {
     }
 }
 
-try {
+function Write-Utf8NoBomFile {
+    <#
+    .SYNOPSIS
+    Writes text as UTF-8 without a BOM. Windows PowerShell 5.1's -Encoding UTF8
+    emits a BOM, which several JSON consumers reject.
+    #>
+    param([string]$Path, [string]$Content)
+    $fullPath = $Path
+    if (-not [System.IO.Path]::IsPathRooted($fullPath)) {
+        $fullPath = Join-Path (Get-Location).ProviderPath $fullPath
+    }
+    [System.IO.File]::WriteAllText($fullPath, $Content, (New-Object System.Text.UTF8Encoding($false)))
+    return $fullPath
+}
+
+function Invoke-NcentralHunt {
+    <#
+    .SYNOPSIS
+    Orchestrates the configured checks and writes the reports. Returns the exit
+    code the caller should surface.
+    #>
+    param()
+
+    if ([string]::IsNullOrWhiteSpace($IocFile)) {
+        $IocFile = Resolve-DefaultIocFile
+    }
     if (-not (Test-Path -LiteralPath $IocFile -PathType Leaf)) {
         throw "IoC file not found: $IocFile"
     }
 
     $iocs = Get-Content -LiteralPath $IocFile -Raw -Encoding UTF8 | ConvertFrom-Json
+    $schemaProblems = @(Test-IocSchema -Iocs $iocs)
+    if ($schemaProblems.Count -gt 0) {
+        throw ("Invalid IoC file '{0}':{1}{2}" -f $IocFile, [Environment]::NewLine, ($schemaProblems -join [Environment]::NewLine))
+    }
+
     $endpointIocs = $iocs.endpoint
     $networkIocs = $iocs.network
 
@@ -617,13 +956,24 @@ try {
     if ($RecentDays -le 0) { throw 'RecentDays must be greater than zero.' }
 
     if ($EventCorrelationWindowMinutes -le 0) {
-        $EventCorrelationWindowMinutes = [int]$endpointIocs.eventCorrelationWindowMinutes
+        if ($null -ne $endpointIocs.PSObject.Properties['eventCorrelationWindowMinutes']) {
+            $EventCorrelationWindowMinutes = [int]$endpointIocs.eventCorrelationWindowMinutes
+        }
     }
     if ($EventCorrelationWindowMinutes -le 0) { $EventCorrelationWindowMinutes = 15 }
 
+    $elevated = Test-IsElevated
+    if (-not $elevated) {
+        $message = 'Not running elevated. Service command lines, other users'' profiles, and the Application Event Log may be unreadable.'
+        if (-not $AllowNonElevated) {
+            throw "$message Re-run from an elevated session, or pass -AllowNonElevated to accept reduced coverage."
+        }
+        Write-Warning $message
+    }
+
     Write-Host ("[{0}] N-central compromise hunt v{1} on {2}" -f (Get-Date -Format o), $ScannerVersion, $env:COMPUTERNAME)
     Write-Host ("Lookback: {0} day(s); event window: {1} minute(s); IoC file: {2}" -f $RecentDays, $EventCorrelationWindowMinutes, $IocFile)
-    Write-Host 'Mode: read-only (no remediation).'
+    Write-Host ("Mode: read-only (no remediation); elevated: {0}." -f $elevated)
 
     if (-not $SkipServices) {
         Write-Host 'Checking services and processes for cloudflared / tunnel persistence...'
@@ -635,7 +985,7 @@ try {
     }
     if (-not $SkipLogs) {
         Write-Host 'Scanning Take Control logs for recent activity and IOC matches...'
-        Invoke-TakeControlLogChecks -EndpointIocs $endpointIocs -NetworkIocs $networkIocs -Days $RecentDays
+        Invoke-TakeControlLogChecks -EndpointIocs $endpointIocs -NetworkIocs $networkIocs -Days $RecentDays -MaxScanChars $MaxLogScanBytes
     }
     if (-not $SkipEvents) {
         Write-Host 'Querying Application Event Log for 4102 / 8192 / 8193 correlation...'
@@ -670,6 +1020,13 @@ try {
         cves         = @($iocs.cves)
         recentDays   = $RecentDays
         eventCorrelationWindowMinutes = $EventCorrelationWindowMinutes
+        elevated     = $elevated
+        skipped      = @(@(
+            $(if ($SkipServices) { 'services' })
+            $(if ($SkipDocuments) { 'documents' })
+            $(if ($SkipLogs) { 'logs' })
+            $(if ($SkipEvents) { 'events' })
+        ) | Where-Object { $_ })
         readOnly     = $true
         sources      = @($iocs.sources)
         summary      = $summary
@@ -680,7 +1037,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($OutputPath)) {
         $OutputPath = "ncentral-endpoint-scan-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmss')
     }
-    $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $OutputPath -Encoding UTF8
+    $writtenPath = Write-Utf8NoBomFile -Path $OutputPath -Content ($report | ConvertTo-Json -Depth 8)
 
     if (-not [string]::IsNullOrWhiteSpace($CsvPath)) {
         Convert-FindingsToCsvRows -Findings $ordered |
@@ -691,7 +1048,8 @@ try {
     if ($actionable.Count -gt 0) {
         $actionable |
             Select-Object Severity, ArtifactType, Timestamp, Target, Details |
-            Format-Table -Wrap -AutoSize
+            Format-Table -Wrap -AutoSize |
+            Out-Host
     }
     else {
         Write-Host 'No Critical/High/Medium findings.'
@@ -699,7 +1057,7 @@ try {
 
     Write-Host ("Findings: {0} (Critical={1}, High={2}, Medium={3}, Info={4}); errors={5}" -f `
         $summary.total, $summary.critical, $summary.high, $summary.medium, $summary.info, $summary.scanErrors)
-    Write-Host "JSON report: $OutputPath"
+    Write-Host "JSON report: $writtenPath"
     if (-not [string]::IsNullOrWhiteSpace($CsvPath)) {
         Write-Host "CSV report:  $CsvPath"
     }
@@ -708,10 +1066,24 @@ try {
         $ordered
     }
 
-    if ($summary.critical -gt 0 -or $summary.high -gt 0) { exit 1 }
-    exit 0
+    if ($summary.critical -gt 0 -or $summary.high -gt 0) { return 1 }
+    return 0
 }
-catch {
-    Write-Error $_
-    exit 2
+
+# Dot-sourcing loads the functions above for testing without starting a scan.
+if ($MyInvocation.InvocationName -ne '.') {
+    try {
+        $exitCode = 0
+        Invoke-NcentralHunt | ForEach-Object {
+            if ($_ -is [int]) { $exitCode = $_ } else { $_ }
+        }
+        exit $exitCode
+    }
+    catch {
+        # -ErrorAction Continue is required: this script sets $ErrorActionPreference
+        # to Stop, which would otherwise make Write-Error itself terminating and
+        # skip the exit below, surfacing exit code 1 instead of the documented 2.
+        Write-Error -ErrorRecord $_ -ErrorAction Continue
+        exit 2
+    }
 }
