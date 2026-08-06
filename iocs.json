@@ -1,0 +1,70 @@
+{
+  "campaign": "N-able N-central CVE-2026-18556 / CVE-2026-18577",
+  "sources": [
+    "https://www.n-able.com/blog/n-central-security-update-august-4-2026",
+    "https://www.huntress.com/blog/n-able-vulnerability-exploitation",
+    "https://developer.n-able.com/n-central/recipes/cve-2026-18577-detection"
+  ],
+  "cves": [
+    "CVE-2026-18556",
+    "CVE-2026-18577"
+  ],
+  "unaffectedBuild": "2026.3.1.7",
+  "network": {
+    "attackerIps": [
+      "173.249.252.176",
+      "173.249.252.200",
+      "185.156.46.150",
+      "23.234.94.43",
+      "37.153.90.88",
+      "37.19.210.32",
+      "68.235.46.214",
+      "68.235.46.235",
+      "87.249.138.34",
+      "92.118.112.181"
+    ],
+    "maliciousDomains": [
+      "mousears.synology.me",
+      "wagoosh.direct.quickconnect.to",
+      "who-ripped-one.direct.quickconnect.to"
+    ],
+    "notes": "Several published IPs are NordVPN or Mullvad exit nodes. An IP match alone is not proof of compromise; correlate with Take Control session timing, viewer identity, and endpoint artifacts."
+  },
+  "endpoint": {
+    "takeControlLogDirectory": "C:\\ProgramData\\GetSupportService_N-Central\\Logs",
+    "takeControlLogPatterns": [
+      "BASupSrvc_*.log*",
+      "BASupTSHelper_*.log*"
+    ],
+    "serviceNameExact": [
+      "Cloudflared"
+    ],
+    "cloudflaredBinaryNames": [
+      "cloudflared.exe"
+    ],
+    "suspiciousServicePathPatterns": [
+      "\\Users\\",
+      "\\AppData\\",
+      "\\ProgramData\\",
+      "\\Temp\\",
+      "\\Windows\\Temp\\",
+      "\\Downloads\\"
+    ],
+    "documentsSvchostRelativePath": "Documents\\svchost.exe",
+    "applicationEventIds": [4102, 8192, 8193],
+    "eventCorrelationWindowMinutes": 15,
+    "suspiciousEventTokens": [
+      "MSP Support",
+      "mspsupport@n-able.com",
+      "Take Control",
+      "BASup"
+    ],
+    "recentDays": 14
+  },
+  "severity": {
+    "critical": "Known attacker IP in Take Control logs, or Cloudflared service from an unusual path with tunnel arguments",
+    "high": "Exact Cloudflared service name, Documents\\svchost.exe, or correlated Application Event IDs 4102/8192/8193 with suspicious tokens",
+    "medium": "Recent Take Control logs without IP match, cloudflared binary/service heuristics requiring authorization review",
+    "info": "Informational context such as Take Control log directory presence"
+  }
+}

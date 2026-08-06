@@ -1,0 +1,18 @@
+# Local hunt reports
+ncentral-*-scan-*.json
+ncentral-*-scan-*.csv
+*-scan-*.json
+*-scan-*.csv
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
